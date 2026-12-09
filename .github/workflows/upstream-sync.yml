@@ -19,6 +19,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       pr-number: ${{ steps.sync.outputs.pr-number }}
+      mergeable: ${{ steps.sync.outputs.mergeable }}
+      upstream-sha: ${{ steps.sync.outputs.upstream-sha }}
+      base-sha: ${{ steps.sync.outputs.base-sha }}
     steps:
       - name: Create or refresh upstream sync PR
         id: sync
@@ -78,7 +81,7 @@ jobs:
                   'Sync `kubeflow/hub:main` into `opendatahub-io/model-registry:main`.',
                   '',
                   'This PR follows upstream main and automatically includes new upstream commits.',
-                  'This workflow does not resolve conflicts or merge the PR (mergeMethod: none).',
+                  'This workflow does not merge the PR (mergeMethod: none). If the only conflicts are in go.sum, it opens a replacement PR that regenerates them.',
                   '',
                   markerStart,
                   'Conflict status: Pending GitHub mergeability check.',
@@ -130,6 +133,9 @@ jobs:
               : `${body}\n\n${section}`;
             await github.rest.pulls.update({ ...pull, body: updatedBody });
             core.setOutput('pr-number', pr.number);
+            core.setOutput('mergeable', String(pr.mergeable));
+            core.setOutput('upstream-sha', pr.head.sha);
+            core.setOutput('base-sha', pr.base.sha);
 
             await core.summary
               .addLink(`Sync PR #${pr.number}`, pr.html_url)
@@ -189,3 +195,214 @@ jobs:
                 name: conflictLabel,
               });
             }
+
+  # When the sync PR conflicts only in go.sum files, merge upstream on an ODH
+  # branch, regenerate them with go mod tidy, and open a replacement PR.
+  resolve-go-sum:
+    needs: sync
+    if: needs.sync.outputs.mergeable == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the resolved branch and delete superseded ones
+    outputs:
+      pr-number: ${{ steps.publish.outputs.pr-number }}
+    env:
+      SYNC_PR_NUMBER: ${{ needs.sync.outputs.pr-number }}
+      UPSTREAM_SHA: ${{ needs.sync.outputs.upstream-sha }}
+      BASE_SHA: ${{ needs.sync.outputs.base-sha }}
+    steps:
+      # The branch name pins both inputs, so a later run with the same upstream
+      # head and ODH base reuses the existing branch and PR.
+      - name: Name the resolution branch
+        run: echo "BRANCH=upstream-sync/go-sum-${UPSTREAM_SHA:0:12}-${BASE_SHA:0:12}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.base-sha }}
+          fetch-depth: 0
+
+      - name: Check for an existing resolution branch
+        id: existing
+        run: |
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go
+        if: steps.existing.outputs.exists == 'false'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.3"
+
+      - name: Merge upstream and regenerate conflicted go.sum files
+        id: resolve
+        if: steps.existing.outputs.exists == 'false'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/kubeflow/hub.git main
+          git switch -c "$BRANCH"
+          scripts/upstream_sync_resolve_go_sum.sh "$UPSTREAM_SHA"
+
+      # GITHUB_TOKEN cannot push commits that change .github/workflows, so this
+      # fails when the upstream commits include workflow changes.
+      - name: Push the resolution branch
+        id: push
+        if: steps.resolve.outputs.status == 'resolved'
+        run: |
+          if git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The sync account opens the PR so that pull_request workflows run on it;
+      # PRs opened with GITHUB_TOKEN do not trigger workflows.
+      - name: Open the replacement PR and report status
+        id: publish
+        if: ${{ !cancelled() }}
+        uses: actions/github-script@v7
+        env:
+          BRANCH_EXISTS: ${{ steps.existing.outputs.exists }}
+          RESOLVE_STATUS: ${{ steps.resolve.outputs.status }}
+          RESOLVE_DETAIL: ${{ steps.resolve.outputs.detail }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+        with:
+          github-token: ${{ secrets.KUBEFLOW2ODH_SYNC_TOKEN }}
+          script: |
+            const repo = context.repo;
+            const { BRANCH: branch, UPSTREAM_SHA: upstreamSha, RESOLVE_DETAIL: detail } = process.env;
+            const syncNumber = Number(process.env.SYNC_PR_NUMBER);
+            const branchPrefix = 'upstream-sync/go-sum-';
+
+            let status;
+            let resolved;
+            if (process.env.BRANCH_EXISTS === 'true' || process.env.PUSHED === 'true') {
+              const existing = await github.paginate(github.rest.pulls.list, {
+                ...repo,
+                state: 'all',
+                head: `${repo.owner}:${branch}`,
+                per_page: 100,
+              });
+              resolved = existing.find(pr => pr.state === 'open');
+              const closed = existing.find(pr => pr.state === 'closed');
+              if (!resolved && closed) {
+                status = `Auto-resolved PR #${closed.number} for this upstream head and ODH base was closed; not reopening it.`;
+              } else if (!resolved) {
+                const files = (detail || '').split(' ').filter(Boolean);
+                const { data } = await github.rest.pulls.create({
+                  ...repo,
+                  base: 'main',
+                  head: branch,
+                  title: 'chore: sync upstream kubeflow/hub main (go.sum auto-resolved)',
+                  body: [
+                    `Supersedes #${syncNumber}.`,
+                    '',
+                    `Merges \`kubeflow/hub@${upstreamSha}\` into ODH \`main\`. The automatic sync PR conflicts only in go.sum, so the upstream sync workflow regenerated each conflicted file with \`go mod tidy\` against its auto-merged go.mod, then ran \`go mod verify\` and \`go build ./...\`:`,
+                    '',
+                    ...files.map(file => `- \`${file}\``),
+                    '',
+                    'Review the upstream commits as for any sync PR. Merge with a merge commit (`tide/merge-method-merge`); do not squash or rebase.',
+                    `After this PR merges, close #${syncNumber}.`,
+                  ].join('\n'),
+                });
+                resolved = data;
+                core.info(`Created ${resolved.html_url}`);
+              }
+            } else if (process.env.RESOLVE_STATUS === 'resolved') {
+              status = `go.sum conflicts were resolved, but pushing \`${branch}\` failed. If the upstream commits change .github/workflows, GITHUB_TOKEN cannot push them; resolve manually.`;
+            } else {
+              status = `Automatic go.sum resolution did not apply (${process.env.RESOLVE_STATUS || 'not run'}): ${detail || 'see the workflow run.'}`;
+            }
+
+            const superseded = [];
+            if (resolved) {
+              status = `Auto-resolved replacement PR: #${resolved.number} (conflicts were only in go.sum).`;
+              core.setOutput('pr-number', resolved.number);
+              // Close replacement PRs for older upstream heads or ODH bases.
+              const open = await github.paginate(github.rest.pulls.list, {
+                ...repo,
+                state: 'open',
+                base: 'main',
+                per_page: 100,
+              });
+              for (const pr of open) {
+                if (pr.number === resolved.number) continue;
+                if (pr.user.login !== resolved.user.login) continue;
+                if (pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) continue;
+                if (!pr.head.ref.startsWith(branchPrefix)) continue;
+                await github.rest.issues.createComment({
+                  ...repo,
+                  issue_number: pr.number,
+                  body: `Superseded by #${resolved.number}.`,
+                });
+                await github.rest.pulls.update({ ...repo, pull_number: pr.number, state: 'closed' });
+                superseded.push(pr.head.ref);
+              }
+            }
+            core.setOutput('superseded-branches', superseded.join(' '));
+
+            // Add the outcome to the status block that the sync job just wrote.
+            const markerEnd = '<!-- upstream-sync-status:end -->';
+            const { data: syncPr } = await github.rest.pulls.get({ ...repo, pull_number: syncNumber });
+            const body = syncPr.body || '';
+            const end = body.indexOf(markerEnd);
+            if (end >= 0) {
+              await github.rest.pulls.update({
+                ...repo,
+                pull_number: syncNumber,
+                body: `${body.slice(0, end)}\n${status}\n${body.slice(end)}`,
+              });
+            }
+            await core.summary.addRaw(status).write();
+
+      - name: Delete superseded resolution branches
+        if: steps.publish.outputs.superseded-branches != ''
+        env:
+          SUPERSEDED: ${{ steps.publish.outputs.superseded-branches }}
+        run: |
+          for branch in $SUPERSEDED; do
+            git push origin --delete "$branch" || echo "::warning::Could not delete $branch"
+          done
+
+  resolved-labels:
+    needs: resolve-go-sum
+    if: needs.resolve-go-sum.outputs.pr-number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    # Must match labeler.yml so its read/replace cannot overwrite these labels.
+    concurrency:
+      group: pr-labels-${{ needs.resolve-go-sum.outputs.pr-number }}
+      cancel-in-progress: false
+    steps:
+      - name: Label the replacement PR for a merge commit
+        uses: actions/github-script@v7
+        env:
+          RESOLVED_PR_NUMBER: ${{ needs.resolve-go-sum.outputs.pr-number }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const repo = context.repo;
+            const name = 'tide/merge-method-merge';
+            try {
+              await github.rest.issues.getLabel({ ...repo, name });
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              await github.rest.issues.createLabel({
+                ...repo,
+                name,
+                color: '0052cc',
+                description: 'Use a merge commit when merging this PR',
+              });
+            }
+            await github.rest.issues.addLabels({
+              ...repo,
+              issue_number: Number(process.env.RESOLVED_PR_NUMBER),
+              labels: [name],
+            });
