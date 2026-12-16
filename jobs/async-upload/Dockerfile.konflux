@@ -4,7 +4,7 @@
 
 FROM registry.redhat.io/rhtas/cosign-rhel9:1.5.1@sha256:e50c6793b3985bad3f02e8f4281378525a08fa8938c34cdec8d8c17ddf270130 AS cosign
 
-FROM quay.io/aipcc/base-images/cpu-el9.8:3.6@sha256:4bb32b6fb838f989f1a6cdb87f8255ee1d6792368c24035f31ad9d0ef710eede AS base
+FROM quay.io/aipcc/base-images/cpu-el9.8:3.6@sha256:ae46a09a8ae3d37cd2e6fe4315c74c62825e6465c0fff3cb28ac278ca96e650d AS base
 
 USER 0
 
